@@ -22,7 +22,7 @@ class ControleRobo(Node):
         self.junta_esq = self.sim.getObject('/Corpo_dyn/Junta1')
         self.junta_dir = self.sim.getObject('/Corpo_dyn/Junta2')
 
-        # --- Pose inicial ---
+        # --- Pose inicial (para transformar ground truth para odom) ---
         pose_inicial = self.sim.getObjectPose(self.corpo)
         self.x0 = pose_inicial[0]
         self.y0 = pose_inicial[1]
@@ -31,24 +31,23 @@ class ControleRobo(Node):
         cosy_cosp = 1 - 2 * (qy * qy + qz * qz)
         self.yaw0 = math.atan2(siny_cosp, cosy_cosp)
 
-        # --- Odometria começa em (0,0,0) ---
+        # --- Odometria começa em (0,0,0) no referencial odom ---
         self.x = 0.0
         self.y = 0.0
         self.yaw = 0.0
 
-        # --- Parâmetros do robô (NÃO ALTERAR) ---
-        self.L = 0.256
-        self.r = 0.06
+        # --- Parâmetros do robô ---
+        self.L = 0.256   # distância entre rodas (m)
+        self.r = 0.06    # raio da roda (m)
         self.maxWheelSpeed = 30.0
         self.timeout = 5.0
 
-        # --- Fator de escala (REMOVIDO: 1.0) ---
-        self.fator_escala = 1.0
+        # --- Ruído configurável ---
+        self.enable_noise = False
+        self.noise_std = 0.05
 
         # --- Estado ---
         self.last_time = self.get_clock().now()
-        self.enable_noise = False
-        self.noise_std = 0.05
         self.last_cmd_time = self.get_clock().now()
         self.cmd_received = False
 
@@ -67,7 +66,7 @@ class ControleRobo(Node):
         self.timer_timeout = self.create_timer(0.1, self.check_timeout)
 
         self.get_logger().info(f'Pose inicial: x={self.x0:.3f}, y={self.y0:.3f}, yaw={self.yaw0:.3f}')
-        self.get_logger().info('Odometria baseada na pose real (getObjectPose) como fallback.')
+        self.get_logger().info(f'Odometria pelas rodas iniciada. Ruído: {self.enable_noise}')
 
     def cmd_callback(self, msg):
         v = msg.linear.x
@@ -103,29 +102,22 @@ class ControleRobo(Node):
         if dt <= 0:
             return
 
-        # --- Odometria baseada na pose real (fallback) ---
-        try:
-            pose = self.sim.getObjectPose(self.corpo)
-            real_x_mundo = pose[0]
-            real_y_mundo = pose[1]
-            qx, qy, qz, qw = pose[3], pose[4], pose[5], pose[6]
-            siny_cosp = 2 * (qw * qz + qx * qy)
-            cosy_cosp = 1 - 2 * (qy * qy + qz * qz)
-            real_yaw_mundo = math.atan2(siny_cosp, cosy_cosp)
+        # --- Odometria pelas rodas ---
+        v_esq = self.sim.getJointVelocity(self.junta_esq)
+        v_dir = self.sim.getJointVelocity(self.junta_dir)
 
-            # Transforma para odom
-            dx = real_x_mundo - self.x0
-            dy = real_y_mundo - self.y0
-            self.x = dx * math.cos(-self.yaw0) - dy * math.sin(-self.yaw0)
-            self.y = dx * math.sin(-self.yaw0) + dy * math.cos(-self.yaw0)
-            self.yaw = real_yaw_mundo - self.yaw0
-            while self.yaw > math.pi: self.yaw -= 2 * math.pi
-            while self.yaw < -math.pi: self.yaw += 2 * math.pi
-        except Exception as e:
-            self.get_logger().warning(f'Erro ao obter pose real: {e}')
-            return
+        if self.enable_noise:
+            v_esq += self.noise_std * (2 * random.random() - 1)
+            v_dir += self.noise_std * (2 * random.random() - 1)
 
-        # Publica /odom
+        v = (v_esq + v_dir) * self.r / 2
+        w = (v_dir - v_esq) * self.r / self.L
+
+        self.x += v * math.cos(self.yaw) * dt
+        self.y += v * math.sin(self.yaw) * dt
+        self.yaw += w * dt
+
+        # --- Publica /odom (pose estimada) ---
         odom = Odometry()
         odom.header.stamp = now.to_msg()
         odom.header.frame_id = 'odom'
@@ -134,11 +126,11 @@ class ControleRobo(Node):
         odom.pose.pose.position.y = self.y
         odom.pose.pose.orientation.z = math.sin(self.yaw / 2)
         odom.pose.pose.orientation.w = math.cos(self.yaw / 2)
-        odom.twist.twist.linear.x = 0.0  # não calculado (fallback)
-        odom.twist.twist.angular.z = 0.0
+        odom.twist.twist.linear.x = v
+        odom.twist.twist.angular.z = w
         self.pub_odom.publish(odom)
 
-        # Publica TF
+        # --- Publica TF odom -> base_link ---
         tf = TransformStamped()
         tf.header.stamp = now.to_msg()
         tf.header.frame_id = 'odom'
@@ -149,16 +141,44 @@ class ControleRobo(Node):
         tf.transform.rotation.w = math.cos(self.yaw / 2)
         self.tf_broadcaster.sendTransform(tf)
 
-        # Erro (deve ser ~0, pois a odometria usa a pose real)
-        erro_pos = 0.0
-        erro_yaw = 0.0
-        msg_erro = Float32MultiArray()
-        msg_erro.data = [erro_pos, erro_yaw]
-        self.pub_erro.publish(msg_erro)
+        # --- Ground truth (pose real transformada para odom) ---
+        try:
+            pose = self.sim.getObjectPose(self.corpo)
+            real_x_mundo = pose[0]
+            real_y_mundo = pose[1]
+            qx, qy, qz, qw = pose[3], pose[4], pose[5], pose[6]
+            siny_cosp = 2 * (qw * qz + qx * qy)
+            cosy_cosp = 1 - 2 * (qy * qy + qz * qz)
+            real_yaw_mundo = math.atan2(siny_cosp, cosy_cosp)
 
-        self.get_logger().info(
-            f'Odom (pose real): x={self.x:.3f} y={self.y:.3f} yaw={self.yaw:.3f}'
-        )
+            # Transforma para odom (relativo à pose inicial)
+            dx = real_x_mundo - self.x0
+            dy = real_y_mundo - self.y0
+            real_x_odom = dx * math.cos(-self.yaw0) - dy * math.sin(-self.yaw0)
+            real_y_odom = dx * math.sin(-self.yaw0) + dy * math.cos(-self.yaw0)
+            real_yaw_odom = real_yaw_mundo - self.yaw0
+            while real_yaw_odom > math.pi: real_yaw_odom -= 2 * math.pi
+            while real_yaw_odom < -math.pi: real_yaw_odom += 2 * math.pi
+
+            # --- Erro (odometria vs. ground truth) ---
+            erro_x = self.x - real_x_odom
+            erro_y = self.y - real_y_odom
+            erro_pos = math.sqrt(erro_x**2 + erro_y**2)
+            erro_yaw = self.yaw - real_yaw_odom
+            while erro_yaw > math.pi: erro_yaw -= 2 * math.pi
+            while erro_yaw < -math.pi: erro_yaw += 2 * math.pi
+
+            msg_erro = Float32MultiArray()
+            msg_erro.data = [erro_pos, erro_yaw]
+            self.pub_erro.publish(msg_erro)
+
+            self.get_logger().info(
+                f'Odom: x={self.x:.3f} y={self.y:.3f} yaw={self.yaw:.3f} | '
+                f'Real: x={real_x_odom:.3f} y={real_y_odom:.3f} yaw={real_yaw_odom:.3f} | '
+                f'Erro: pos={erro_pos:.3f} yaw={erro_yaw:.3f}'
+            )
+        except Exception as e:
+            self.get_logger().warning(f'Erro ao obter ground truth: {e}')
 
 def main(args=None):
     rclpy.init(args=args)
